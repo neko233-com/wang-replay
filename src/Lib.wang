@@ -1,0 +1,125 @@
+// wang-replay — deterministic input frame log with stable text serialization and SHA-256 checksum.
+
+pub class Frame {
+    Tick: int64;
+    Mask: int64;
+    X: int64;
+    Y: int64;
+}
+
+pub class Replay {
+    Ok: bool;
+    Error: string;
+    Version: int32;
+    Seed: int64;
+    Frames: List<Frame>;
+
+    // Strictly increasing nonnegative ticks. Rewind explicitly via Truncate.
+    pub fn Record(tick: int64, mask: int64, x: int64, y: int64) -> bool {
+        if (tick < 0) { return false; }
+        if (self.Frames.Len() > 0 && tick <= self.Frames.Get(self.Frames.Len()-1).Tick) { return false; }
+        self.Frames.Push(new Frame { Tick: tick, Mask: mask, X: x, Y: y });
+        return true;
+    }
+
+    pub fn Truncate(ticks: int64) -> void {
+        while (self.Frames.Len() > 0 && self.Frames.Get(self.Frames.Len()-1).Tick > ticks) {
+            self.Frames.RemoveAt(self.Frames.Len()-1);
+        }
+    }
+}
+
+pub fn New(seed: int64) -> Replay {
+    const frames: List<Frame> = List.New();
+    return new Replay { Ok: true, Error: "", Version: 1, Seed: seed, Frames: frames };
+}
+
+pub fn FrameCount(r: Replay) -> int32 { return r.Frames.Len(); }
+
+pub fn Serialize(r: Replay) -> string {
+    const rows: List<string> = List.New();
+    var i: int32 = 0;
+    while (i < r.Frames.Len()) {
+        const f: Frame = r.Frames.Get(i);
+        rows.Push(ToString(f.Tick) + "," + ToString(f.Mask) + "," + ToString(f.X) + "," + ToString(f.Y));
+        i += 1;
+    }
+    return "R" + ToString(r.Version) + "|" + ToString(r.Seed) + "|" + rows.Join(";");
+}
+
+class ParsedI64 { Ok: bool; Value: int64; }
+
+// Negative-domain decimal accumulation preserves INT64_MIN and checks
+// bounds before multiplication, no permissive integer conversion.
+fn ParseNumber(text: string) -> ParsedI64 {
+    const bad = new ParsedI64 { Ok:false, Value:0 };
+    if (text.Len() == 0 || text.Len() > 20) { return bad; }
+    const negative: bool = text.Substr(0,1) == "-";
+    var i: int32 = 0;
+    if (negative) { i = 1; }
+    if (i >= text.Len()) { return bad; }
+    if (text.Substr(i,1) == "0" && (negative || text.Len() - i != 1)) { return bad; }
+    const minimum:int64 = -9223372036854775807 - 1;
+    var value:int64 = 0;
+    while (i < text.Len()) {
+        const c:string = text.Substr(i,1);
+        if (c < "0" || c > "9") { return bad; }
+        const digit:int64 = c.ToI64();
+        if (value < minimum/10) { return bad; }
+        value *= 10;
+        if (value < minimum+digit) { return bad; }
+        value -= digit;
+        i += 1;
+    }
+    if (!negative) {
+        if (value == minimum) { return bad; }
+        value = -value;
+    }
+    return new ParsedI64 { Ok:true, Value:value };
+}
+
+fn ParseFrame(s: string) -> Frame {
+    const bad = new Frame { Tick:-1, Mask:0, X:0, Y:0 };
+    const parts: [string] = s.Split(",");
+    if (parts.Len() != 4) { return bad; }
+    const t=ParseNumber(parts[0]);const m=ParseNumber(parts[1]);const x=ParseNumber(parts[2]);const y=ParseNumber(parts[3]);
+    if (!t.Ok || !m.Ok || !x.Ok || !y.Ok || t.Value < 0) { return bad; }
+    return new Frame { Tick:t.Value, Mask:m.Value, X:x.Value, Y:y.Value };
+}
+
+pub fn Parse(text: string) -> Replay {
+    const badFrames: List<Frame> = List.New();
+    const bad = new Replay { Ok:false, Error:"invalid", Version:0, Seed:0, Frames:badFrames };
+    const parts: [string] = text.Split("|");
+    if (parts.Len() != 3 || parts[0] != "R1") { return bad; }
+    const seed=ParseNumber(parts[1]);
+    if (!seed.Ok) { return bad; }
+    const output=New(seed.Value);
+    if (parts[2] != "") {
+        const items: [string] = parts[2].Split(";");
+        var i:int32=0;
+        while (i < items.Len()) {
+            const f=ParseFrame(items[i]);
+            if (f.Tick < 0 || !output.Record(f.Tick,f.Mask,f.X,f.Y)) { return bad; }
+            i+=1;
+        }
+    }
+    return output;
+}
+
+pub fn Checksum(r: Replay) -> string {
+    return Crypto.Sha256(Serialize(r));
+}
+
+pub fn Verify(r: Replay, checksumHex: string) -> bool {
+    return Checksum(r) == checksumHex;
+}
+
+pub fn InputAt(r: Replay, tick: int64) -> Frame {
+    var i: int32 = 0;
+    while (i < r.Frames.Len()) {
+        if (r.Frames.Get(i).Tick == tick) { const f=r.Frames.Get(i);return new Frame { Tick:f.Tick, Mask:f.Mask, X:f.X, Y:f.Y }; }
+        i += 1;
+    }
+    return new Frame { Tick: -1, Mask: 0, X: 0, Y: 0 };
+}
